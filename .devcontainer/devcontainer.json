@@ -1,4 +1,4 @@
-/ Dev container for VS Code and JetBrains IDEs.
+// Dev container for VS Code and JetBrains IDEs.
 {
   "name": "Frappe Bench Dev",
   "dockerComposeFile": "docker-compose.yml",
