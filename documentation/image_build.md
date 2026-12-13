@@ -1,45 +1,103 @@
-# Build your custom Frappe Image
+# Build a custom image
 
-Building a custom image, allows you to include all the apps you wish to pre-install in your Frappe environment.
-This image will be used in the main docker-compose file, located in the Production directory, named `production.yml` 
+The official `frappe/erpnext` image contains Frappe and ERPNext only. To run
+other apps in production, including your own, build an image that contains
+them and use it in `production/production.yml`.
+
+This repository no longer ships its own Containerfile. Images are built from
+the maintained recipes in
+[frappe_docker](https://github.com/frappe/frappe_docker), so you get upstream's
+nginx configuration and security fixes without copying them here.
 
 ## Prerequisites
-A location to store your custom image. This can be a private or public repository.
-You can host your images on Docker Hub, GitHub Container Registry, or any other container registry.
 
- For this example, we will be using a private repository, and storing the image on GitHub Container Registry.
- 
+- Docker with BuildKit/Buildx (the default in current Docker releases).
+- A registry to push to, such as GitHub Container Registry or Docker Hub.
+
 ## Steps
-1. Pull the repo to your local machine: `git clone https://github.com/Henry-Do-Su/frappe_deployer`
 
-2. Navigate to the `production` directory: `cd production`
+1. Clone this repository and the upstream build recipes for your Frappe
+   version. Use the `version-15` branch for Frappe v15 and `main` for v16:
 
-3. Edit the `apps.json` file to include the apps you want to pre-install in your custom image.
+   ```bash
+   git clone https://github.com/Henry-Do-Su/frappe_deployer
+   cd frappe_deployer
+   git clone --depth 1 --branch version-15 https://github.com/frappe/frappe_docker
+   ```
 
-4. Encode the apps.json file to base64. On Linux, use `export APPS_JSON_BASE64=$(base64 -w 0 apps.json)`
+   For a reproducible build, pin a release tag instead of a branch, for
+   example `--branch 'v.4.4.0+f15'`. Tags are listed at
+   <https://github.com/frappe/frappe_docker/tags>; the suffix is the Frappe
+   major version.
 
-5. Edit the Containerfile if you wish to change python, node, or frappe versions. Leave as default if you wish to use the latest versions.
+2. Edit `production/apps.json` to list the apps to include. Use branches that
+   match your Frappe version:
 
-6. If your repository is private, you will need to create a PAT key. Follow this guide: https://docs.github.com/en/github/authenticating-to-github/keeping-your-account-and-data-secure/creating-a-personal-access-token
+   ```json
+   [
+     {
+       "url": "https://github.com/frappe/erpnext.git",
+       "branch": "version-15"
+     },
+     {
+       "url": "https://github.com/MYACCOUNT/MYAPP.git",
+       "branch": "main"
+     }
+   ]
+   ```
 
-7. Run the following command to build your image, remember to use your PAT key if your repository is private (This applies to Docker Hub and any other container registry): 
+3. Build the image. `apps.json` is passed as a build secret, so it is not
+   stored in the image:
 
-Make sure to replace the tag value with your own tag value. For example: `--tag=ghcr.io/<GITHUBUSERNAME>/<IMAGENAME>:<TAGVALUE>`
-
-```
+   ```bash
    docker build \
-    --build-arg=FRAPPE_PATH=https://github.com/frappe/frappe \
-    --build-arg=FRAPPE_BRANCH=version-15 \
-    --build-arg=PYTHON_VERSION=3.11.4 \
-    --build-arg=NODE_VERSION=18.17.1 \
-    --build-arg=APPS_JSON_BASE64="$APPS_JSON_BASE64" \
-    --tag=ghcr.io/henry-do-su/frappedemo:1.0.0 \
-    --file=Containerfile .
+     --build-arg=FRAPPE_PATH=https://github.com/frappe/frappe \
+     --build-arg=FRAPPE_BRANCH=version-15 \
+     --secret=id=apps_json,src=production/apps.json \
+     --tag=ghcr.io/<USERNAME>/<IMAGE>:<TAG> \
+     --file=frappe_docker/images/layered/Containerfile \
+     frappe_docker
+   ```
+
+   Add `--no-cache` when you rebuild to pick up new commits on the same
+   branches.
+
+4. Push it:
+
+   ```bash
+   docker login ghcr.io
+   docker push ghcr.io/<USERNAME>/<IMAGE>:<TAG>
+   ```
+
+5. Point the production stack at it in `production/.env`:
+
+   ```dotenv
+   IMAGE=ghcr.io/<USERNAME>/<IMAGE>
+   IMAGE_TAG=<TAG>
+   INSTALL_APPS=erpnext,myapp
+   ```
+
+   If the registry is private, run `docker login` on the server too.
+
+Continue with the [production guide](production.md).
+
+## Private app repositories
+
+For a private repository, put a read-only access token in the URL in a copy of
+`apps.json` that you do **not** commit:
+
+```json
+{ "url": "https://<TOKEN>@github.com/MYACCOUNT/MYAPP.git", "branch": "main" }
 ```
-8. Wait for the image to build. Once complete, you can push the image to your repository. 
 
-For example: `docker push ghcr.io/Henry-Do-Su/frappedemo:1.0.0`
+Because the file is mounted as a build secret and the recipe deletes each
+app's `.git` directory, the token does not end up in the image or its history.
+Never pass `apps.json` with `--build-arg`: build arguments are stored in the
+image metadata.
 
-9. Once the image is pushed, you can use it in the production.yml file.
+## Other build options
 
-To view the production setup guide, click [here](../documentation/production.md)
+The upstream recipes accept more build arguments (Python and Node versions,
+wkhtmltopdf, and so on) and include a second recipe, `images/custom`, that
+builds everything from a plain Python base image. See the
+[frappe_docker build guide](https://github.com/frappe/frappe_docker/blob/main/docs/02-setup/02-build-setup.md).
