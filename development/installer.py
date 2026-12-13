@@ -1,207 +1,379 @@
 #!/usr/bin/env python3
+
 import argparse
-import os
-import subprocess
 import json
+import os
+import re
+import subprocess
 import sys
 
-RED_COLOR = "\033[31m"
-GREEN_COLOR = "\33[92m"
-YELLOW_COLOR = "\33[93m"
-COLOR_RESET = "\033[0m"
+RED = "\033[31m"
+GREEN = "\033[92m"
+YELLOW = "\033[93m"
+RESET = "\033[0m"
 
-def cprint(*args, level: int = 1):
-    message = " ".join(map(str, args))
-    color = COLOR_RESET
-    if level == 1: color = RED_COLOR
-    elif level == 2: color = GREEN_COLOR
-    elif level == 3: color = YELLOW_COLOR
-    print(color, message, COLOR_RESET, file=sys.stderr if level == 1 else sys.stdout)
+# Compose service names, see .devcontainer/docker-compose.yml
+DB_HOSTS = {"mariadb": "mariadb", "postgres": "postgresql"}
+DB_ROOT_USERS = {"mariadb": "root", "postgres": "postgres"}
+REDIS_CACHE = "redis://redis-cache:6379"
+REDIS_QUEUE = "redis://redis-queue:6379"
 
-def run_command(command, cwd=None, env=None, check=True):
-    print(f"{YELLOW_COLOR}Running: {' '.join(command)}{COLOR_RESET} {f'(in {cwd})' if cwd else ''}")
-    try:
-        process = subprocess.run(command, cwd=cwd, env=env, check=check, capture_output=True, text=True)
-        if process.stdout:
-            print(process.stdout)
-        if process.stderr:
-            print(process.stderr, file=sys.stderr)
-        return process
-    except subprocess.CalledProcessError as e:
-        cprint(f"Error running command: {' '.join(command)}", level=1)
-        cprint(f"Return Code: {e.returncode}", level=1)
-        if e.stdout:
-            cprint("--- STDOUT ---", level=1)
-            cprint(e.stdout, level=1)
-        if e.stderr:
-            cprint("--- STDERR ---", level=1)
-            cprint(e.stderr, level=1)
-        raise
+SECRET_FLAGS = ("--db-root-password", "--admin-password")
 
-def main():
-    parser = get_args_parser()
-    args = parser.parse_args()
 
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    workspace_root = os.path.dirname(script_dir)
-    bench_path = os.path.join(workspace_root, args.bench_name)
+class SetupError(Exception):
+    """A setup step failed in a way the user has to fix."""
 
-    env = os.environ.copy()
 
-    init_bench_if_not_exist(args, bench_path, env)
-    create_site_if_not_exist(args, bench_path, env)
-    install_apps(args, bench_path, env)
-    configure_bench(args, bench_path, env)
+def info(message):
+    print(f"{GREEN}{message}{RESET}", flush=True)
+
+
+def note(message):
+    print(f"{YELLOW}{message}{RESET}", flush=True)
+
+
+def error(message):
+    print(f"{RED}{message}{RESET}", file=sys.stderr, flush=True)
+
+
+def redact(command):
+    """Hide password values when a command is echoed to the terminal."""
+    shown = []
+    for part in command:
+        flag = part.split("=", 1)[0]
+        if flag in SECRET_FLAGS and "=" in part:
+            shown.append(f"{flag}=***")
+        else:
+            shown.append(redact_url(part))
+    return " ".join(shown)
+
+
+def redact_url(url):
+    """Hide credentials embedded in a URL (https://token@host/...)."""
+    return re.sub(r"(://)[^@/]+@", r"\1***@", url)
+
+
+def run(command, cwd, env=None, capture=False):
+    """Run a command, streaming its output unless capture is set.
+
+    Raises subprocess.CalledProcessError when the command fails.
+    """
+    note(f"$ {redact(command)}")
+    return subprocess.run(
+        command,
+        cwd=cwd,
+        env=env,
+        check=True,
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+    )
+
 
 def get_args_parser():
-    parser = argparse.ArgumentParser(description="Frappe Bench Setup Script for Dev Containers")
-    parser.add_argument("-j", "--apps-json", type=str, default="apps.json", help="Path to apps.json (relative to script dir)")
-    parser.add_argument("-b", "--bench-name", type=str, default="frappe-bench", help="Bench directory name (created in repo root)")
-    parser.add_argument("-s", "--site-name", type=str, default="development.localhost", help="Site name")
-    parser.add_argument("-r", "--frappe-repo", type=str, default="https://github.com/frappe/frappe", help="Frappe repo URL")
-    parser.add_argument("-t", "--frappe-branch", type=str, default="version-15", help="Frappe repo branch")
-    parser.add_argument("-a", "--admin-password", type=str, default="admin", help="Admin password for site")
-    parser.add_argument("-d", "--db-type", type=str, default="mariadb", choices=["mariadb", "postgres"], help="Database type")
-    parser.add_argument("-v", "--verbose", action="store_true", help="Verbose output (bench commands already show output)")
-    parser.add_argument("--force-site-creation", action="store_true", help="Force site creation even if it exists")
+    parser = argparse.ArgumentParser(
+        description="Frappe bench setup for the dev container (safe to re-run)."
+    )
+    parser.add_argument(
+        "-j",
+        "--apps-json",
+        default="apps.json",
+        help="apps.json path, relative to this script (default: apps.json)",
+    )
+    parser.add_argument(
+        "-b",
+        "--bench-name",
+        default="frappe-bench",
+        help="bench directory, created in the repository root (default: frappe-bench)",
+    )
+    parser.add_argument(
+        "-s",
+        "--site-name",
+        default="development.localhost",
+        help="site name (default: development.localhost)",
+    )
+    parser.add_argument(
+        "-r",
+        "--frappe-repo",
+        default="https://github.com/frappe/frappe",
+        help="Frappe repository URL",
+    )
+    parser.add_argument(
+        "-t",
+        "--frappe-branch",
+        default=os.environ.get("FRAPPE_BRANCH", "version-15"),
+        help="Frappe branch (default: $FRAPPE_BRANCH or version-15)",
+    )
+    parser.add_argument(
+        "-p",
+        "--py-version",
+        default=None,
+        help="pyenv Python version for the bench virtualenv, e.g. 3.12 "
+        "(default: the image default)",
+    )
+    parser.add_argument(
+        "-a",
+        "--admin-password",
+        default="admin",
+        help="Administrator password for the site (default: admin)",
+    )
+    parser.add_argument(
+        "-d",
+        "--db-type",
+        default="mariadb",
+        choices=sorted(DB_HOSTS),
+        help="database type (default: mariadb)",
+    )
+    parser.add_argument(
+        "--db-root-password",
+        default=os.environ.get("DB_ROOT_PASSWORD", "superpassword"),
+        help="database root password (default: $DB_ROOT_PASSWORD)",
+    )
+    parser.add_argument(
+        "--force-site-creation",
+        action="store_true",
+        help="drop the site (without a backup) and create it again",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="pass --verbose to bench init",
+    )
     return parser
 
-def set_config(bench_path, key, value):
-    run_command(["bench", "set-config", "-g", key, value], cwd=bench_path)
 
-def init_bench_if_not_exist(args, bench_path, env):
+def init_bench(args, bench_path):
+    apps_dir = os.path.join(bench_path, "apps", "frappe")
+    sites_dir = os.path.join(bench_path, "sites")
+
     if os.path.exists(bench_path):
-        cprint(f"Bench directory '{bench_path}' already exists. Skipping init.", level=3)
+        if not (os.path.isdir(apps_dir) and os.path.isdir(sites_dir)):
+            raise SetupError(
+                f"'{bench_path}' exists but is not a complete bench (an earlier "
+                "run probably failed). Delete it and run the installer again."
+            )
+        note(f"Bench '{bench_path}' already exists, skipping bench init.")
         return
 
-    cprint(f"Initializing Frappe bench in '{bench_path}'...", level=2)
-    init_command = [
-        "bench", "init",
+    info(f"Initialising bench in '{bench_path}' (this takes several minutes)...")
+    env = os.environ.copy()
+    if args.py_version:
+        # pyenv shims pick the interpreter from this variable.
+        env["PYENV_VERSION"] = args.py_version
+
+    command = [
+        "bench",
+        "init",
         "--skip-redis-config-generation",
         f"--frappe-path={args.frappe_repo}",
         f"--frappe-branch={args.frappe_branch}",
-        bench_path
     ]
+    if args.verbose:
+        command.append("--verbose")
+    command.append(bench_path)
 
-    run_command(init_command, cwd=os.path.dirname(bench_path), env=env)
-    cprint("Bench initialized.", level=2)
+    run(command, cwd=os.path.dirname(bench_path), env=env)
 
-def configure_bench(args, bench_path, env):
-    cprint("Configuring Bench...", level=2)
-    set_config(bench_path, "developer_mode", "1")
-    cprint("Set developer_mode=1", level=3)
+    if not os.path.isdir(apps_dir):
+        raise SetupError(
+            f"bench init did not create '{bench_path}'. Fix the error above and retry."
+        )
 
-    if args.db_type == "mariadb":
-        db_host = "mariadb"
-    elif args.db_type == "postgres":
-        db_host = "postgresql"
-    else:
-        cprint(f"Unsupported db_type: {args.db_type}", level=1)
-        sys.exit(1)
 
-    set_config(bench_path, "db_host", db_host)
-    cprint(f"Set db_host to {db_host}", level=3)
-    set_config(bench_path, "redis_cache", "redis://redis-cache:6379")
-    cprint("Set redis_cache to redis://redis-cache:6379", level=3)
-    set_config(bench_path, "redis_queue", "redis://redis-queue:6379")
-    cprint("Set redis_queue to redis://redis-queue:6379", level=3)
-    set_config(bench_path, "redis_socketio", "redis://redis-queue:6379")
-    cprint("Set redis_socketio to redis://redis-queue:6379", level=3)
+def configure_bench(args, bench_path):
+    """Point the bench at the compose services. Must run before new-site."""
+    info("Configuring bench...")
+    settings = [
+        ("db_host", DB_HOSTS[args.db_type], False),
+        ("redis_cache", REDIS_CACHE, False),
+        ("redis_queue", REDIS_QUEUE, False),
+        # Kept for apps that still read the pre-v15 key.
+        ("redis_socketio", REDIS_QUEUE, False),
+        ("developer_mode", "1", True),
+    ]
+    for key, value, parse in settings:
+        flags = "-gp" if parse else "-g"
+        run(["bench", "set-config", flags, key, value], cwd=bench_path)
+
 
 def site_exists(bench_path, site_name):
-    """Checks if a site exists in the bench."""
-    sites_dir = os.path.join(bench_path, "sites")
-    return os.path.exists(os.path.join(sites_dir, site_name))
+    return os.path.isfile(os.path.join(bench_path, "sites", site_name, "site_config.json"))
 
-def create_site_if_not_exist(args, bench_path, env):
-    """Creates a new site if it doesn't already exist."""
-    if site_exists(bench_path, args.site_name) and not args.force_site_creation:
-        cprint(f"Site '{args.site_name}' already exists. Skipping creation.", level=3)
-        cprint("Use --force-site-creation flag in installer.py if you want to recreate it (data will be lost!).", level=3)
-        run_command(["bench", "use", args.site_name], cwd=bench_path)
-        run_command(["bench", "set-config", "db_host", os.environ.get('DB_HOST', 'mariadb' if args.db_type == 'mariadb' else 'postgresql')], cwd=bench_path)
-        run_command(["bench", "set-config", "developer_mode", "1"], cwd=bench_path) # Ensure dev mode is on
-        return
 
-    if args.force_site_creation and site_exists(bench_path, args.site_name):
-         cprint(f"Recreating site '{args.site_name}' due to --force-site-creation flag...", level=3)
-         run_command(["bench", "drop-site", args.site_name, "--force"], cwd=bench_path)
-
-    cprint(f"Creating Site {args.site_name}...", level=2)
-    db_host = "mariadb" if args.db_type == "mariadb" else "postgresql"
-    db_root_password = "superpassword"
-
-    new_site_cmd = [
-        "bench", "new-site", args.site_name,
-        f"--db-type={args.db_type}",
-        f"--db-host={db_host}",
-        f"--db-root-password={db_root_password}",
-        f"--admin-password={args.admin_password}",
-        "--install-app", "frappe",
-        "--set-default"
+def create_site(args, bench_path):
+    root_credentials = [
+        f"--db-root-username={DB_ROOT_USERS[args.db_type]}",
+        f"--db-root-password={args.db_root_password}",
     ]
 
+    if site_exists(bench_path, args.site_name):
+        if not args.force_site_creation:
+            note(f"Site '{args.site_name}' already exists, skipping new-site.")
+            run(["bench", "use", args.site_name], cwd=bench_path)
+            return
+        note(f"Dropping site '{args.site_name}' (--force-site-creation)...")
+        run(
+            ["bench", "drop-site", args.site_name, "--force", "--no-backup"]
+            + root_credentials,
+            cwd=bench_path,
+        )
 
-    run_command(new_site_cmd, cwd=bench_path, env=env)
-    cprint(f"Site {args.site_name} created successfully.", level=2)
+    info(f"Creating site '{args.site_name}'...")
+    command = [
+        "bench",
+        "new-site",
+        args.site_name,
+        f"--db-type={args.db_type}",
+        f"--db-host={DB_HOSTS[args.db_type]}",
+        f"--admin-password={args.admin_password}",
+        "--set-default",
+    ] + root_credentials
+    if args.db_type == "mariadb":
+        command.append("--mariadb-user-host-login-scope=%")
+    run(command, cwd=bench_path)
 
 
-def install_apps(args, bench_path, env):
-    """Installs apps listed in apps.json onto the site."""
-    apps_json_path = os.path.join(os.path.dirname(__file__), args.apps_json)
-    if not os.path.exists(apps_json_path):
-        cprint(f"apps.json not found at {apps_json_path}. Skipping app installation.", level=3)
-        return
+def normalise_url(url):
+    """Reduce a git URL to host/path so https, ssh and token forms compare equal."""
+    url = url.strip().lower()
+    url = re.sub(r"^[a-z+]+://", "", url)
+    url = re.sub(r"^[^@/]+@", "", url)
+    url = url.replace(":", "/", 1) if "/" not in url.split(":", 1)[0] else url
+    url = re.sub(r"\.git$", "", url.rstrip("/"))
+    return url
 
-    cprint(f"Processing apps from {args.apps_json}...", level=2)
+
+def repo_name(url):
+    return re.sub(r"\.git$", "", re.split(r"[/:]", url.rstrip("/"))[-1])
+
+
+def list_app_dirs(bench_path):
+    apps_dir = os.path.join(bench_path, "apps")
+    return {
+        name
+        for name in os.listdir(apps_dir)
+        if os.path.isdir(os.path.join(apps_dir, name)) and not name.startswith(".")
+    }
+
+
+def find_fetched_app(bench_path, url):
+    """Return the app directory already cloned from url, or None.
+
+    bench names the directory after the app, which is not always the
+    repository name, so the git remotes are compared instead.
+    """
+    wanted = normalise_url(url)
+    for name in sorted(list_app_dirs(bench_path)):
+        app_path = os.path.join(bench_path, "apps", name)
+        result = subprocess.run(
+            ["git", "-C", app_path, "remote", "-v"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+        )
+        for line in result.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and normalise_url(parts[1]) == wanted:
+                return name
+    guess = repo_name(url)
+    return guess if guess in list_app_dirs(bench_path) else None
+
+
+def installed_apps(bench_path, site_name):
+    result = run(
+        ["bench", "--site", site_name, "list-apps"], cwd=bench_path, capture=True
+    )
+    return {line.split()[0] for line in result.stdout.splitlines() if line.strip()}
+
+
+def load_apps(args):
+    apps_json = os.path.join(os.path.dirname(os.path.abspath(__file__)), args.apps_json)
+    if not os.path.exists(apps_json):
+        note(f"{apps_json} not found, no extra apps to install.")
+        return []
     try:
-        with open(apps_json_path, 'r') as f:
-            apps_to_install = json.load(f)
-    except json.JSONDecodeError:
-        cprint(f"Error reading or parsing {apps_json_path}", level=1)
+        with open(apps_json, encoding="utf-8") as handle:
+            apps = json.load(handle)
+    except json.JSONDecodeError as exc:
+        raise SetupError(f"{apps_json} is not valid JSON: {exc}") from exc
+    if not isinstance(apps, list) or not all(
+        isinstance(app, dict) and app.get("url") for app in apps
+    ):
+        raise SetupError(f'{apps_json} must be a list of {{"url": ..., "branch": ...}}.')
+    return apps
+
+
+def install_apps(args, bench_path):
+    apps = load_apps(args)
+    if not apps:
+        note("No apps listed in apps.json.")
         return
-    except FileNotFoundError:
-        cprint(f"Could not find {apps_json_path}", level=1)
-        return
 
-    if not apps_to_install:
-         cprint("No apps listed in apps.json to install.", level=3)
-         return
+    for app in apps:
+        url, branch = app["url"], app.get("branch")
+        name = find_fetched_app(bench_path, url)
 
-    # Ensure the correct site context is set
-    run_command(["bench", "use", args.site_name], cwd=bench_path)
+        if name:
+            note(f"App '{name}' is already in the bench, skipping get-app.")
+        else:
+            info(f"Getting app from {redact_url(url)}" + (f" ({branch})" if branch else ""))
+            before = list_app_dirs(bench_path)
+            command = ["bench", "get-app"]
+            if branch:
+                command += ["--branch", branch]
+            command.append(url)
+            run(command, cwd=bench_path)
+            new_dirs = list_app_dirs(bench_path) - before
+            if len(new_dirs) != 1:
+                raise SetupError(
+                    f"Could not tell which app 'bench get-app {redact_url(url)}' added "
+                    f"(new directories: {sorted(new_dirs) or 'none'})."
+                )
+            name = new_dirs.pop()
 
-    for app_info in apps_to_install:
-        app_name = app_info['url'].split('/')[-1].replace('.git', '')
-        app_url = app_info['url']
-        app_branch = app_info.get('branch')
+        if name in installed_apps(bench_path, args.site_name):
+            note(f"App '{name}' is already installed on '{args.site_name}'.")
+        else:
+            info(f"Installing '{name}' on '{args.site_name}'...")
+            run(["bench", "--site", args.site_name, "install-app", name], cwd=bench_path)
 
-        cprint(f"Getting app '{app_name}' from {app_url}" + (f" (branch: {app_branch})" if app_branch else ""), level=2)
-        get_app_cmd = ["bench", "get-app", app_url]
-        if app_branch:
-            get_app_cmd.extend(["--branch", app_branch])
 
-        try:
-            run_command(get_app_cmd, cwd=bench_path, env=env)
-            cprint(f"Installing app '{app_name}' on site '{args.site_name}'...", level=2)
-            # Check if app is already installed before trying to install
-            installed_apps_process = run_command(["bench", "list-apps"], cwd=bench_path, check=False)
-            if app_name not in installed_apps_process.stdout.splitlines():
-                 run_command(["bench", "install-app", app_name], cwd=bench_path, env=env)
-                 cprint(f"App '{app_name}' installed successfully.", level=2)
-            else:
-                 cprint(f"App '{app_name}' already installed on site. Skipping install command.", level=3)
-        except subprocess.CalledProcessError:
-            cprint(f"Failed to get or install app '{app_name}'. Please check logs.", level=1)
+def site_url():
+    codespace = os.environ.get("CODESPACE_NAME")
+    domain = os.environ.get("GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN")
+    if codespace and domain:
+        return f"https://{codespace}-8000.{domain}"
+    return "http://localhost:8000"
 
+
+def main():
+    args = get_args_parser().parse_args()
+
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    bench_path = os.path.join(os.path.dirname(script_dir), args.bench_name)
+
+    try:
+        init_bench(args, bench_path)
+        configure_bench(args, bench_path)
+        create_site(args, bench_path)
+        install_apps(args, bench_path)
+    except subprocess.CalledProcessError as exc:
+        error(f"\nSetup failed: command exited with code {exc.returncode}:")
+        error(f"  {redact(exc.cmd)}")
+        error("Fix the error above and run the installer again; finished steps are skipped.")
+        return exc.returncode or 1
+    except SetupError as exc:
+        error(f"\nSetup failed: {exc}")
+        return 1
+
+    info("\nDevelopment environment is ready.")
+    info(f"  Start the server:  cd {bench_path} && bench start")
+    info(f"  Open the site:     {site_url()}")
+    info(f"  Log in as:         Administrator / {args.admin_password}")
+    return 0
 
 
 if __name__ == "__main__":
-    try:
-        main()
-        cprint("\nDevelopment environment setup complete!", level=2)
-        cprint(f"Run 'bench start' or 'bench watch' in '{os.path.join(os.path.dirname(__file__), '../frappe-bench')}' to start the server.", level=2) # Adjust path if bench name changes
-        cprint(f"Access the site at http://{os.environ.get('CODESPACE_NAME', 'localhost')}:{os.environ.get('FRONTEND_PORT', '8000')}", level=2) # Use env vars for dynamic URLs if in Codespaces/Gitpod
-    except Exception as e:
-        cprint(f"\nSetup failed: {e}", level=1)
-        sys.exit(1)
+    sys.exit(main())
