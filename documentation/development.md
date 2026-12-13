@@ -1,88 +1,195 @@
-# Creating a Development Environment
+# Development environment
 
-The following has been developed on a Linux distro such as Ubuntu (Recommended)
+A dev container with Frappe, MariaDB and Redis. Opening the repository in the
+container creates a bench, a site and the apps you list, then starts the dev
+server.
 
-## Table of Contents
-1. [VS Code Setup](#vs-code-setup)
-2. [Jetbrains Setup](#jetbrains-setup)
-3. [Default Parameters](#default-parameters)
+Developed and tested on Linux. On Windows, clone the repository inside the
+WSL2 filesystem (not under `/mnt/c`), otherwise the bench will be very slow.
 
+## Contents
 
-### VS Code Setup
+1. [Quick start (VS Code)](#quick-start-vs-code)
+2. [JetBrains IDEs](#jetbrains-ides)
+3. [What gets created](#what-gets-created)
+4. [Choosing the Frappe version](#choosing-the-frappe-version)
+5. [Adding apps](#adding-apps)
+6. [Private repositories](#private-repositories)
+7. [Installer options](#installer-options)
+8. [Starting again from scratch](#starting-again-from-scratch)
+9. [Defaults](#defaults)
 
-1. Pull the repo to your local machine: `git clone https://github.com/Henry-Do-Su/frappe_deployer`
+## Quick start (VS Code)
 
-2. Make sure you have installed the Dev Containers Extension in VS Code (ID: ms-vscode-remote.remote-containers).
+1. Install Docker and the
+   [Dev Containers extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers)
+   (`ms-vscode-remote.remote-containers`).
+2. Clone the repository and open it:
 
-3. If the extension is installed, you will see a green icon in the bottom left corner of VS Code. Click on it and select "Open Folder in Container".
+   ```bash
+   git clone https://github.com/Henry-Do-Su/frappe_deployer
+   code frappe_deployer
+   ```
 
-4. Once in the container: `cd development`
+3. Optional: edit `development/apps.json` to choose the apps to install
+   (see [Adding apps](#adding-apps)).
+4. Run **Dev Containers: Reopen in Container** from the command palette.
 
-5. Edit apps.json to include the apps you want to install in your development environment. If the App you want to install is a private repo,
-you will need to include your PAT key in the URL. 
+The first start takes several minutes: it runs `development/installer.py`,
+which downloads Frappe and builds its assets. Progress is shown in the
+terminal. When it finishes, a `server` terminal runs `bench start`.
 
-For example: `"url": "https://github.com/MYACCOUNT/MYAPP.git"",` becomes `"url": "https://<PAT_KEY>@github.com/MYACCOUNT/MYAPP.git"`"
+5. Open <http://localhost:8000> and log in as `Administrator` / `admin`.
 
-**Note:** The next step will install Frappe v15, Python Version 3.11.6, Node v18.18.2 and the apps listed in apps.json.
+If the installer fails, fix the cause and run it again from a terminal in the
+container. Steps that already succeeded are skipped:
 
-You can run `python -V` to check the python version and `node -v` to check the node version, use these in your ./installer flags.
-6. Run `./installer.py` or `./installer.py -t version-15 -p 3.11.6 -n v18.18.2 -j apps.json -v`
+```bash
+python development/installer.py
+```
 
-**Note** If you want to change any default parameters for the installation, edit the installer.py file and change the default parser values.
+## JetBrains IDEs
 
-7. Once the installation is complete, you can run `bench start` to start the development server. You can access the site at `localhost:8000`
+These steps use PyCharm Professional. Other JetBrains IDEs with dev container
+support work the same way.
 
-### Jet Brains Setup
+1. Clone the repository and open it in the IDE.
+2. Open `.devcontainer/devcontainer.json` and click the dev container icon in
+   the gutter:
 
+   ![img.png](img.png)
 
-In this example, we will be using PyCharm Professional Edition. The following steps should be similar for other JetBrains IDEs.
+3. Choose **Create Dev Container and Mount Sources**:
 
-1. Pull the repo to your local machine: `git clone https://github.com/Henry-Do-Su/frappe_deployer`
+   ![img_1.png](img_1.png)
 
-2. Replace the devcontainer.json file in the root directory with the devcontainer.json file in the jetbrains directory.
+4. When the installer has finished, set the project interpreter to
+   `/workspace/frappe-bench/env/bin/python`.
 
-3. Initiate the Container by clicking on the Virtual Container Image inside of the devcontainer.json file:
+To start the container from JetBrains Gateway instead, follow
+<https://www.jetbrains.com/help/idea/connect-to-devcontainer.html#start_from_gateway>.
 
-![img.png](img.png)
+## What gets created
 
+| Item | Location |
+| --- | --- |
+| Bench | `frappe-bench/` in the repository root (git-ignored) |
+| Site | `development.localhost` |
+| Apps | Frappe plus everything in `development/apps.json` |
+| Database | MariaDB in the `mariadb` container, data in a Docker volume |
 
-![img_1.png](img_1.png)
+Inside the container the repository is mounted at `/workspace`, so the bench
+is at `/workspace/frappe-bench`. Run `bench` commands from there.
 
+To create your own app:
 
-**NOTE** If you want to launch the container locally or remotely using JetBrains Gateway, follow this guide: https://www.jetbrains.com/help/idea/connect-to-devcontainer.html#start_from_gateway
+```bash
+cd /workspace/frappe-bench
+bench new-app my_app
+bench --site development.localhost install-app my_app
+```
 
+## Choosing the Frappe version
 
-4. Once in the container: `cd development`
+The default is `version-15`. To use another branch, create
+`.devcontainer/.env` **before** the first start:
 
+```dotenv
+FRAPPE_BRANCH=version-16
+```
 
-5. Edit apps.json to include the apps you want to install in your development environment. If the App you want to install is a private repo,
-you will need to include your PAT key in the URL. 
+Use matching branches for the apps in `development/apps.json`.
 
-For example: `"url": "https://github.com/MYACCOUNT/MYAPP.git"",` becomes `"url": "https://<PAT_KEY>@github.com/MYACCOUNT/MYAPP.git"`"
+The container image is `frappe/bench:latest`, which currently ships Python
+3.14 and 3.12 and Node 24 and 22. Two more settings are available:
 
-**Note:** The next step will install Frappe v15, Python Version 3.11.6, Node v18.18.2 and the apps listed in apps.json.
-You can run `python -V` to check the python version and `node -v` to check the node version, use these in your ./installer flags.
+- Pin the image for a reproducible environment by adding
+  `BENCH_IMAGE=frappe/bench:<tag>` to `.devcontainer/.env`
+  ([available tags](https://hub.docker.com/r/frappe/bench/tags)).
+- Build the bench with the older Python by adding `-p 3.12` to the
+  `postCreateCommand` in `.devcontainer/devcontainer.json`. This only applies
+  when the bench is first created.
 
+## Adding apps
 
-6. Run `./installer.py` or `./installer.py -t version-15 -p 3.11.6 -n v18.18.2 -j apps.json -v`
+List the apps in `development/apps.json`:
 
+```json
+[
+  {
+    "url": "https://github.com/frappe/erpnext.git",
+    "branch": "version-15"
+  }
+]
+```
 
-**Note** If you want to change any default parameters for the installation, edit the installer.py file and change the default parser values.
+Then run `python development/installer.py`. It fetches and installs anything
+that is missing and leaves the rest alone.
 
+## Private repositories
 
-7. Once the installation is complete, you can run `bench start` to start the development server. You can access the site at `localhost:8000`
+Do not put access tokens in `apps.json`: the file is tracked by git, and the
+token is also saved in the cloned app's git configuration.
 
-## Default Parameters
-Site Name: `development.localhost`
+Use an SSH URL instead. VS Code forwards your local SSH agent into the
+container, so your existing key works without copying it:
 
-Default Port: `8000`
+```json
+[
+  {
+    "url": "git@github.com:MYACCOUNT/MYAPP.git",
+    "branch": "main"
+  }
+]
+```
 
-Default Admin User: `Administrator`
+Run `ssh -T git@github.com` once in a container terminal to accept the host
+key, then run the installer.
 
-Default Admin Password: `admin`
+## Installer options
 
-Default Database Type: `mariadb`
+`python development/installer.py --help` lists every option.
 
-Default Database Password: `superpassword`
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `-j`, `--apps-json` | `apps.json` | Apps file, relative to `development/` |
+| `-b`, `--bench-name` | `frappe-bench` | Bench directory in the repository root |
+| `-s`, `--site-name` | `development.localhost` | Site to create |
+| `-r`, `--frappe-repo` | `https://github.com/frappe/frappe` | Frappe repository |
+| `-t`, `--frappe-branch` | `$FRAPPE_BRANCH` or `version-15` | Frappe branch |
+| `-p`, `--py-version` | image default | pyenv Python version for the bench |
+| `-a`, `--admin-password` | `admin` | Administrator password |
+| `-d`, `--db-type` | `mariadb` | `mariadb` or `postgres` |
+| `--db-root-password` | `$DB_ROOT_PASSWORD` | Database root password |
+| `--force-site-creation` | off | Drop the site without a backup and recreate it |
+| `-v`, `--verbose` | off | Verbose `bench init` |
 
+To use PostgreSQL, uncomment the `postgresql` service and volume in
+`.devcontainer/docker-compose.yml`, rebuild the container and pass
+`--db-type postgres`.
 
+## Starting again from scratch
+
+1. Delete the `frappe-bench` directory.
+2. Remove the database volume. Its name ends in `mariadb-data`:
+
+   ```bash
+   docker volume ls --filter name=mariadb-data
+   docker volume rm <volume name>
+   ```
+
+3. Run **Dev Containers: Rebuild Container**.
+
+## Defaults
+
+| Setting | Value |
+| --- | --- |
+| Site | `development.localhost` |
+| URL | <http://localhost:8000> |
+| Admin user | `Administrator` |
+| Admin password | `admin` |
+| Database | MariaDB |
+| Database root password | `superpassword` |
+
+These credentials are for local development only. The ports are forwarded to
+`localhost` by the IDE and are not published on your network.
