@@ -1,43 +1,41 @@
-version: "3"
+# Single-server production stack: Frappe/ERPNext, MariaDB and Redis behind
+# Traefik with automatic Let's Encrypt certificates.
+#
+#   cp .env.example .env && chmod 600 .env    # then edit .env
+#   docker compose -p production -f production.yml up -d
+#
+# Only Traefik publishes ports (80 and 443). Everything else is reachable
+# only on the internal "backend" network.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+# Every Frappe container runs the same image. Set it once in .env.
+x-app: &app
+  image: ${IMAGE:-frappe/erpnext}:${IMAGE_TAG:?Set IMAGE_TAG in .env (see .env.example)}
+  restart: unless-stopped
+  logging: *logging
+  networks:
+    - backend
+  volumes:
+    - sites:/home/frappe/frappe-bench/sites
+    - logs:/home/frappe/frappe-bench/logs
+
+# Long-running Frappe services wait until the bench has been configured.
+x-app-service: &app_service
+  <<: *app
+  depends_on:
+    configurator:
+      condition: service_completed_successfully
 
 services:
-  backend:
-    image: frappe/erpnext:v15.9.1
-    labels:
-      - "traefik.enable=true"
-    deploy:
-      restart_policy:
-        condition: on-failure
-    volumes:
-        - sites:/home/frappe/frappe-bench/sites
-        - logs:/home/frappe/frappe-bench/logs
-
-
+  # One-shot: writes sites/common_site_config.json, then exits.
   configurator:
-    image: frappe/erpnext:v15.9.1
-    deploy:
-      restart_policy:
-        condition: none
-    entrypoint:
-      - bash
-      - -c
-
-    command:
-      - >
-        ls -1 apps > sites/apps.txt;
-        bench set-config -g db_host ${DB_HOST};
-        bench set-config -gp db_port 3306;
-        bench set-config -g redis_cache "redis://${REDIS_CACHE}";
-        bench set-config -g redis_queue "redis://${REDIS_QUEUE}";
-        bench set-config -g redis_socketio "redis://${REDIS_QUEUE}";
-        bench set-config -gp socketio_port ${SOCKETIO_PORT};
-
-    volumes:
-      - sites:/home/frappe/frappe-bench/sites
-      - logs:/home/frappe/frappe-bench/logs
-
-  create-site:
-    image: frappe/erpnext:v15.9.1
+    <<: *app
+    restart: on-failure
     depends_on:
       db:
         condition: service_healthy
@@ -45,197 +43,205 @@ services:
         condition: service_started
       redis-queue:
         condition: service_started
-    deploy:
-      restart_policy:
-        condition: none
-    volumes:
-      - sites:/home/frappe/frappe-bench/sites
-      - logs:/home/frappe/frappe-bench/logs
-    entrypoint:
-      - bash
-      - -c
+    entrypoint: ["bash", "-c"]
     command:
-      - >
-        wait-for-it -t 120 db:3306;
-        wait-for-it -t 120 redis-cache:6379;
-        wait-for-it -t 120 redis-queue:6379;
-        export start=$(date +%s);
-        until [[ $(jq -r ".db_host // empty" sites/common_site_config.json) ]] && \
-              [[ $(jq -r ".redis_cache // empty" sites/common_site_config.json) ]] && \
-              [[ $(jq -r ".redis_queue // empty" sites/common_site_config.json) ]];
-        do
-          echo "Waiting for sites/common_site_config.json to be created";
-          sleep 5;
-          if (( $(date +%s) - start > 120 )); then
-            echo "Could not find sites/common_site_config.json with required keys";
-            exit 1;
-          fi;
-        done &&
-        echo "sites/common_site_config.json found" &&
-        bench new-site --no-mariadb-socket --admin-password ${ADMIN_PASS} --db-root-password ${DB_ROOT_PASS} --install-app erpnext --set-default ${SITE_NAME};
+      - |
+        set -e
+        ls -1 apps > sites/apps.txt
+        bench set-config -g db_host db
+        bench set-config -gp db_port 3306
+        bench set-config -g redis_cache "redis://redis-cache:6379"
+        bench set-config -g redis_queue "redis://redis-queue:6379"
+        bench set-config -g redis_socketio "redis://redis-queue:6379"
+        bench set-config -gp socketio_port 9000
 
-  db:
-    image: mariadb:10.6
-    healthcheck:
-      test: mariadb-admin ping -h localhost --password=${DB_ROOT_PASS}
-      interval: 1s
-      retries: 15
-    deploy:
-      restart_policy:
-        condition: on-failure
-    command:
-      - --character-set-server=utf8mb4
-      - --collation-server=utf8mb4_unicode_ci
-      - --skip-character-set-client-handshake
-      - --skip-innodb-read-only-compressed
+  # One-shot: creates the site on first start, does nothing afterwards.
+  create-site:
+    <<: *app
+    restart: "no"
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
     environment:
-      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASS}
-    volumes:
-      - db-data:/var/lib/mysql
-
-
-
-
-  traefik:
-    image: traefik:2.5
+      SITE_NAME: ${SITE_NAME:?Set SITE_NAME in .env}
+      ADMIN_PASS: ${ADMIN_PASS:?Set ADMIN_PASS in .env}
+      DB_ROOT_PASS: ${DB_ROOT_PASS:?Set DB_ROOT_PASS in .env}
+      # Comma separated. Every app must be present in the image.
+      INSTALL_APPS: ${INSTALL_APPS:-erpnext}
+    entrypoint: ["bash", "-c"]
     command:
-      - --providers.docker=true
-      - --providers.docker.exposedbydefault=false
-      - --entrypoints.web.address=:80
-      - --entrypoints.web.http.redirections.entrypoint.to=websecure
-      - --entrypoints.web.http.redirections.entrypoint.scheme=https
-      - --entrypoints.websecure.address=:443
-      - --certificatesResolvers.main-resolver.acme.httpChallenge=true
-      - --certificatesResolvers.main-resolver.acme.httpChallenge.entrypoint=web
-      - --certificatesResolvers.main-resolver.acme.email=${LE_EMAIL}
-      - --certificatesResolvers.main-resolver.acme.storage=/letsencrypt/acme.json
-    ports:
-      - "80:80"
-      - "443:443"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-      - cert-data:/letsencrypt
+      - |
+        set -e
+        if [ -f "sites/$$SITE_NAME/site_config.json" ]; then
+          echo "Site $$SITE_NAME already exists, nothing to do."
+          exit 0
+        fi
+        install_args=()
+        IFS=',' read -ra apps <<< "$$INSTALL_APPS"
+        for app in "$${apps[@]}"; do
+          app="$${app// /}"
+          if [ -n "$$app" ]; then
+            install_args+=("--install-app=$$app")
+          fi
+        done
+        echo "Creating site $$SITE_NAME ($${install_args[*]:-no extra apps})"
+        bench new-site "$$SITE_NAME" \
+          --mariadb-user-host-login-scope=% \
+          --db-root-username=root \
+          --db-root-password="$$DB_ROOT_PASS" \
+          --admin-password="$$ADMIN_PASS" \
+          "$${install_args[@]}" \
+          --set-default
 
+  backend:
+    <<: *app_service
+    environment:
+      FORWARDED_ALLOW_IPS: "*"
 
   frontend:
-    image: frappe/erpnext:v15.9.1
+    <<: *app
+    command:
+      - nginx-entrypoint.sh
+    stop_signal: SIGQUIT
+    stop_grace_period: 10s
+    depends_on:
+      - backend
+      - websocket
+    networks:
+      - backend
+      - proxy
+    environment:
+      BACKEND: backend:8000
+      SOCKETIO: websocket:9000
+      FRAPPE_SITE_NAME_HEADER: ${SITE_NAME:?Set SITE_NAME in .env}
+      TRUST_UPSTREAM_FORWARDED_PROTO: "on"
+      UPSTREAM_REAL_IP_ADDRESS: ${PROXY_SUBNET:-172.30.250.0/24}
+      UPSTREAM_REAL_IP_HEADER: X-Forwarded-For
+      UPSTREAM_REAL_IP_RECURSIVE: "off"
+      PROXY_READ_TIMEOUT: ${PROXY_READ_TIMEOUT:-120}
+      CLIENT_MAX_BODY_SIZE: ${CLIENT_MAX_BODY_SIZE:-50m}
     labels:
       - traefik.enable=true
+      - traefik.docker.network=${COMPOSE_PROJECT_NAME}_proxy
       - traefik.http.services.frontend.loadbalancer.server.port=8080
       - traefik.http.routers.frontend-http.entrypoints=websecure
       - traefik.http.routers.frontend-http.tls.certresolver=main-resolver
       - traefik.http.routers.frontend-http.rule=Host(`${SITE_NAME}`)
 
-    deploy:
-      restart_policy:
-        condition: on-failure
-    command:
-      - nginx-entrypoint.sh
-    environment:
-      BACKEND: backend:8000
-      FRAPPE_SITE_NAME_HEADER: ${SITE_NAME}
-      SOCKETIO: websocket:9000
-      UPSTREAM_REAL_IP_ADDRESS: 127.0.0.1
-      UPSTREAM_REAL_IP_HEADER: X-Forwarded-For
-      UPSTREAM_REAL_IP_RECURSIVE: "off"
-      PROXY_READ_TIMEOUT: 120
-      CLIENT_MAX_BODY_SIZE: 50m
-    volumes:
-      - sites:/home/frappe/frappe-bench/sites
-      - logs:/home/frappe/frappe-bench/logs
-    ports:
-      - "8080:8080"
-  queue-long:
-    image: frappe/erpnext:v15.9.1
-    labels:
-      - "traefik.enable=false"
-    deploy:
-      restart_policy:
-        condition: on-failure
-    command:
-      - bench
-      - worker
-      - --queue
-      - long,default,short
-    volumes:
-      - sites:/home/frappe/frappe-bench/sites
-      - logs:/home/frappe/frappe-bench/logs
-
-
-  queue-short:
-    image: frappe/erpnext:v15.9.1
-    labels:
-      - "traefik.enable=false"
-    deploy:
-      restart_policy:
-        condition: on-failure
-    command:
-      - bench
-      - worker
-      - --queue
-      - short,default
-    volumes:
-      - sites:/home/frappe/frappe-bench/sites
-      - logs:/home/frappe/frappe-bench/logs
-
-
-  redis-queue:
-    image: redis:6.2-alpine
-    labels:
-      - "traefik.enable=false"
-    deploy:
-      restart_policy:
-        condition: on-failure
-    volumes:
-      - redis-queue-data:/data
-
-
-  redis-cache:
-    image: redis:6.2-alpine
-    labels:
-      - "traefik.enable=false"
-    deploy:
-      restart_policy:
-        condition: on-failure
-    volumes:
-      - redis-cache-data:/data
-
-
-  scheduler:
-    image: frappe/erpnext:v15.9.1
-    labels:
-      - "traefik.enable=false"
-    deploy:
-      restart_policy:
-        condition: on-failure
-    command:
-      - bench
-      - schedule
-    volumes:
-      - sites:/home/frappe/frappe-bench/sites
-      - logs:/home/frappe/frappe-bench/logs
-
-
   websocket:
-    image: frappe/erpnext:v15.9.1
-    deploy:
-      restart_policy:
-        condition: on-failure
+    <<: *app_service
     command:
       - node
       - /home/frappe/frappe-bench/apps/frappe/socketio.js
+
+  queue-short:
+    <<: *app_service
+    command: bench worker --queue short,default
+
+  queue-long:
+    <<: *app_service
+    command: bench worker --queue long,default,short
+
+  scheduler:
+    <<: *app_service
+    command: bench schedule
+
+  # Database and file backups into sites/<site>/private/backups on a timer.
+  # These live on the same server: copy them off-host (see documentation).
+  backup:
+    <<: *app_service
+    stop_grace_period: 2m
+    environment:
+      BACKUP_INTERVAL: ${BACKUP_INTERVAL:-6h}
+    entrypoint: ["bash", "-c"]
+    command:
+      - |
+        trap 'exit 0' TERM INT
+        while true; do
+          sleep "$$BACKUP_INTERVAL" &
+          wait $$!
+          bench --site all backup --with-files || echo "Backup failed, will retry next interval"
+        done
+
+  db:
+    image: mariadb:11.8
+    restart: unless-stopped
+    logging: *logging
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      start_period: 10s
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --skip-character-set-client-handshake
+      - --innodb-snapshot-isolation=OFF
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASS:?Set DB_ROOT_PASS in .env}
+      MARIADB_AUTO_UPGRADE: 1
     volumes:
-      - sites:/home/frappe/frappe-bench/sites
-      - logs:/home/frappe/frappe-bench/logs
+      - db-data:/var/lib/mysql
 
+  redis-cache:
+    image: redis:8.6-alpine
+    restart: unless-stopped
+    logging: *logging
+    networks:
+      - backend
 
+  redis-queue:
+    image: redis:8.6-alpine
+    restart: unless-stopped
+    logging: *logging
+    networks:
+      - backend
+    volumes:
+      - redis-queue-data:/data
 
+  traefik:
+    image: traefik:v3.8
+    restart: unless-stopped
+    logging: *logging
+    networks:
+      - proxy
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.underscoreHeadersStrategy=delete
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      - --entrypoints.websecure.http.underscoreHeadersStrategy=delete
+      - --certificatesResolvers.main-resolver.acme.httpChallenge=true
+      - --certificatesResolvers.main-resolver.acme.httpChallenge.entrypoint=web
+      - --certificatesResolvers.main-resolver.acme.email=${LE_EMAIL:?Set LE_EMAIL in .env}
+      - --certificatesResolvers.main-resolver.acme.storage=/letsencrypt/acme.json
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - cert-data:/letsencrypt
+      - /var/run/docker.sock:/var/run/docker.sock:ro
 
+networks:
+  # Frappe, MariaDB and Redis. Not shared with Traefik.
+  backend:
+  # Traefik <-> frontend only. The subnet is fixed so nginx knows which
+  # address range to trust for X-Forwarded-For. Change PROXY_SUBNET in .env
+  # if it overlaps a network on your server.
+  proxy:
+    ipam:
+      config:
+        - subnet: ${PROXY_SUBNET:-172.30.250.0/24}
 
 volumes:
   db-data:
   redis-queue-data:
-  redis-cache-data:
   sites:
   logs:
   cert-data:
