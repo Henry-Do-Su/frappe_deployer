@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  # Weekly, to catch breakage from upstream images and branches.
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Validate configuration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Compose files
+        run: |
+          docker compose -f .devcontainer/docker-compose.yml config -q
+          cp production/.env.example production/.env
+          docker compose -p production -f production/production.yml config -q
+
+      - name: Check installer and apps files
+        run: |
+          python3 -m py_compile development/installer.py
+          python3 -m json.tool development/apps.json > /dev/null
+          python3 -m json.tool production/apps.json > /dev/null
+
+  dev-environment:
+    name: Build development environment
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      COMPOSE_FILE: .devcontainer/docker-compose.yml
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Let the container user (uid 1000) write to the workspace
+        run: sudo chown -R 1000:1000 .
+
+      - name: Start services
+        run: docker compose up -d --wait
+
+      - name: Run the installer
+        run: docker compose exec -T frappe python development/installer.py
+
+      - name: Run the installer again (must be a no-op)
+        run: docker compose exec -T frappe python development/installer.py
+
+      - name: Start the dev server and wait for it to answer
+        run: |
+          docker compose exec -T -d frappe bash -c "cd frappe-bench && bench start > /tmp/bench.log 2>&1"
+          for attempt in $(seq 1 30); do
+            if docker compose exec -T frappe curl -fsS -H "Host: development.localhost" http://localhost:8000/api/method/ping; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Dev server did not answer in time"
+          docker compose exec -T frappe tail -n 100 /tmp/bench.log
+          exit 1
+
+      - name: Show service logs
+        if: failure()
+        run: docker compose logs --tail 200
